@@ -49,6 +49,9 @@
   let responseLock = false;
   let assistantBeganAt = 0;
   let lastCancelAt = 0;
+  let sessionReady = false;
+  let serverAutoCreate = null;
+  let lastRespCreatedAt = 0;
 
   const rawBuffer = [];
 
@@ -91,7 +94,8 @@
     dc = channel;
     dc.onopen = () => {
       uiLog('DataChannel открыт');
-      talkBtn.disabled = false;
+      // talkBtn will be enabled after confirmed session.updated with create_response:false
+      // talkBtn.disabled = false;
       endBtn.disabled = false;
       // «Спокойный» VAD: без автоответа и без прерывания на стороне сервера
       send({ type:'session.update', session:{
@@ -120,6 +124,22 @@
       try {
         const msg = JSON.parse(ev.data);
 
+// Track session turn_detection flags and allow mic only after our update is applied
+if (msg.type === 'session.created' || msg.type === 'session.updated') {
+  const td = msg.session?.turn_detection;
+  if (td && typeof td.create_response === 'boolean') {
+    serverAutoCreate = td.create_response;
+  }
+  if (msg.type === 'session.updated' && serverAutoCreate === false && !sessionReady) {
+    sessionReady = true;
+    talkBtn.disabled = false; // mic can now be enabled
+    uiLog('Настройки сессии применены — можно включать микрофон');
+  }
+}
+if (msg.type === 'response.created') {
+  lastRespCreatedAt = Date.now();
+}
+
         if (msg.type === 'response.output_started' || msg.type === 'response.started') { window.__lockSinceTs = Date.now();
           respActive = true;
           assistantBeganAt = Date.now();
@@ -144,7 +164,6 @@ if (msg.type === 'response.done' && msg.response?.status && msg.response.status 
   uiLog(`Ответ завершён со статусом: ${msg.response.status} ${details ? '— details: '+details : ''} — разблокирую`);
 }
 if (msg.type === 'response.output_item.done' && msg.item?.status === 'incomplete') {
-  // Иногда сервер завершает item со статусом incomplete перед финальным done
   respActive = false;
   responseLock = false;
   uiLog('Элемент ответа завершён как incomplete — разблокирую');
@@ -183,6 +202,10 @@ if (responseLock) {
   }
 
   function handleUserSpeechStop(userSpeechMs){
+    // анти-дублирование: если сервер всё ещё может сам создавать ответ — не дублируем
+    if (serverAutoCreate === true) return;
+    // фьюз: если только что уже был response.created (≤400 мс) — не создаём второй
+    if (Date.now() - lastRespCreatedAt < 400) return;
     // 1) если ассистент пока молчит — просто создаём ответ
     if (!respActive) { safeCreateResponse(); return; }
 
@@ -243,6 +266,7 @@ if (responseLock) {
 
   function toggleMicSending(){
     if(!micTrack || ended) return;
+    if(!sessionReady && !micTrack.enabled){ uiLog('Жду подтверждение настроек сессии…'); return; }
     micTrack.enabled = !micTrack.enabled;
     uiLog('Микрофон ' + (micTrack.enabled ? 'ВКЛ' : 'ВЫКЛ'));
     talkBtn.textContent = micTrack.enabled ? '🎤 Выкл микрофон' : '🎤 Вкл микрофон';
