@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Focus-Chat Realtime — smooth barge-in v2</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 24px; }
+    .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    button, select { padding: 8px 12px; border-radius: 8px; border: 1px solid #ccc; cursor: pointer; }
+    #logs { margin-top: 16px; padding: 12px; background: #f9f9f9; border-radius: 8px; height: 340px; overflow: auto; white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .status { font-size: 14px; opacity: 0.8; }
+  </style>
+</head>
+<body>
+  <h1>Focus-Chat Realtime — smooth barge-in v2</h1>
+  <div class="row">
+    <button id="connectBtn">Подключиться</button>
+    <button id="talkBtn" disabled>🎤 Вкл/Выкл микрофон</button>
+    <label>Голос:
+      <select id="voiceSelect">
+        <option value="alloy">Alloy</option>
+        <option value="verse">Verse</option>
+        <option value="aria">Aria</option>
+      </select>
+    </label>
+    <button id="endBtn" disabled>⏹ Завершить</button>
+    <button id="saveRawBtn" disabled>💾 Сохранить RAW</button>
+    <span class="status" id="status">Не подключено</span>
+  </div>
+
+  <audio id="remoteAudio" autoplay playsinline></audio>
+  <div id="logs"></div>
+
+<script>
+(async function(){
+  const statusEl = document.getElementById('status');
+  const logsEl = document.getElementById('logs');
+  const connectBtn = document.getElementById('connectBtn');
+  const talkBtn = document.getElementById('talkBtn');
+  const endBtn = document.getElementById('endBtn');
+  const saveRawBtn = document.getElementById('saveRawBtn');
+  const voiceSelect = document.getElementById('voiceSelect');
+  const remoteAudio = document.getElementById('remoteAudio');
+
+  let pc, dc, micStream, micTrack;
+  let ended = false;
+  let respActive = false;
+  let responseLock = false;
+  let assistantBeganAt = 0;
+  let lastCancelAt = 0;
+
+  const rawBuffer = [];
+
+  // --- Настройки барж-ина и анти-гонок ---
+  const MIN_SPEECH_MS = 700;            // минимальная речь пользователя, чтобы считать валидной
+  const SOFT_CANCEL_DELAY_MS = 280;     // задержка перед cancel, чтобы не рубить слово
+  const PRE_ROLL_MS = 1400;             // защита: нельзя перебивать ассистента в первые 1.4с его речи
+  const POST_CANCEL_COOLDOWN_MS = 600;  // защита: пауза после cancel, прежде чем создавать новый ответ
+
+  function uiLog(line){
+    const at = new Date().toLocaleTimeString();
+    const row = `[${at}] ${line}`;
+    logsEl.textContent += row + "\n";
+    logsEl.scrollTop = logsEl.scrollHeight;
+    rawBuffer.push(row);
+    if (rawBuffer.length > 6000) rawBuffer.shift();
+    saveRawBtn.disabled = false;
+  }
+
+  async function saveRaw(){
+    try{
+      const r = await fetch('/api/raw-logs', {
+        method:'POST', headers:{ 'Content-Type':'application/json' },
+        body: JSON.stringify({ lines: rawBuffer })
+      });
+      uiLog(r.ok ? '✅ RAW сохранены' : '❌ RAW save error');
+    } catch(e){
+      uiLog('❌ RAW save fetch error: '+e.message);
+    }
+  }
+
+  async function getEphemeral(){
+    const r = await fetch('/api/ephemeral'); const t = await r.text();
+    if(!r.ok){ uiLog('❌ /api/ephemeral '+r.status+': '+t.slice(0,200)); throw new Error('Нет эфемерного токена'); }
+    return JSON.parse(t);
+  }
+  function send(obj){ if(dc?.readyState === 'open') dc.send(JSON.stringify(obj)); }
+
+  function setupDataChannel(channel){
+    dc = channel;
+    dc.onopen = () => {
+      uiLog('DataChannel открыт');
+      talkBtn.disabled = false;
+      endBtn.disabled = false;
+      // «Спокойный» VAD: без автоответа и без прерывания на стороне сервера
+      send({ type:'session.update', session:{
+        modalities:['audio','text'],
+        voice: voiceSelect.value,
+        input_audio_format:'pcm16',
+        output_audio_format:'pcm16',
+        turn_detection:{
+          type:'server_vad',
+          create_response:false,
+          interrupt_response:false,
+          threshold:0.65,
+          prefix_padding_ms:600,
+          silence_duration_ms:650
+        }
+      }});
+    };
+
+    // Для измерения длительности речи пользователя
+    let userSpeechStart = null;
+
+    dc.onmessage = (ev) => {
+      const isText = typeof ev.data === 'string';
+      uiLog('RAW: ' + (isText ? ev.data : '[binary]'));
+      if (!isText) return;
+      try {
+        const msg = JSON.parse(ev.data);
+
+        if (msg.type === 'response.output_started' || msg.type === 'response.started') { window.__lockSinceTs = Date.now();
+          respActive = true;
+          assistantBeganAt = Date.now();
+        }
+        if (msg.type === 'response.completed' || (msg.type === 'response.done' && msg.response?.status==='completed')) {
+          respActive = false;
+          responseLock = false;
+          window.__lockSinceTs = 0;
+          uiLog('—— ответ завершён ——');
+        }
+        if (msg.type === 'response.error') {
+          respActive = false;
+          responseLock = false;
+          uiLog('Ошибка ответа: ' + (msg.error?.message || 'unknown'));
+        }
+
+// --- ПРОЧНЫЙ ФИКС: разблокировка при неуспешном завершении ---
+if (msg.type === 'response.done' && msg.response?.status && msg.response.status !== 'completed') {
+  respActive = false;
+  responseLock = false;
+  const details = msg.response?.status_details ? JSON.stringify(msg.response.status_details) : '';
+  uiLog(`Ответ завершён со статусом: ${msg.response.status} ${details ? '— details: '+details : ''} — разблокирую`);
+}
+if (msg.type === 'response.output_item.done' && msg.item?.status === 'incomplete') {
+  // Иногда сервер завершает item со статусом incomplete перед финальным done
+  respActive = false;
+  responseLock = false;
+  uiLog('Элемент ответа завершён как incomplete — разблокирую');
+}
+
+
+        if (msg.type === 'input_audio_buffer.speech_started') {
+          userSpeechStart = Date.now();
+        }
+        if (msg.type === 'input_audio_buffer.speech_stopped') {
+          const dur = userSpeechStart ? (Date.now() - userSpeechStart) : 0;
+          userSpeechStart = null;
+          handleUserSpeechStop(dur);
+        }
+      } catch{}
+    };
+  }
+
+  function safeCreateResponse(){
+    // Watchdog: если замок висит слишком долго, снимем его
+const LOCK_MAX_AGE_MS = 5000;
+if (responseLock) {
+  const age = Date.now() - (window.__lockSinceTs || 0);
+  if (!window.__lockSinceTs) window.__lockSinceTs = Date.now();
+  if (age > LOCK_MAX_AGE_MS) {
+    uiLog('⚠️ Предохранитель: responseLock завис >5s — снимаю замок');
+    responseLock = false;
+  }
+}
+
+    const now = Date.now();
+    if (responseLock) return;
+    if (now - lastCancelAt < POST_CANCEL_COOLDOWN_MS) return; // подождать после cancel
+    responseLock = true; window.__lockSinceTs = Date.now();
+    send({ type:'response.create', response:{} });
+  }
+
+  function handleUserSpeechStop(userSpeechMs){
+    // 1) если ассистент пока молчит — просто создаём ответ
+    if (!respActive) { safeCreateResponse(); return; }
+
+    // 2) если ассистент только что начал говорить — не перебиваем (преролл)
+    const ttsAge = Date.now() - assistantBeganAt;
+    if (ttsAge < PRE_ROLL_MS) return;
+
+    // 3) барж-ин допускаем только для «настоящей» речи
+    if (userSpeechMs < MIN_SPEECH_MS) return;
+
+    // 4) мягкий cancel + задержка перед новым ответом
+    setTimeout(() => {
+      if (respActive) {
+        lastCancelAt = Date.now();
+        send({ type:'response.cancel' });
+        uiLog('(мягкий барж‑ин) — отменяю ответ');
+        setTimeout(() => safeCreateResponse(), POST_CANCEL_COOLDOWN_MS);
+      }
+    }, SOFT_CANCEL_DELAY_MS);
+  }
+
+  async function connect(){
+    statusEl.textContent='Подключение…';
+    micStream = await navigator.mediaDevices.getUserMedia({ audio:true });
+    micTrack = micStream.getAudioTracks()[0];
+
+    pc = new RTCPeerConnection();
+    pc.ontrack = (e)=>{ remoteAudio.srcObject=e.streams[0]; remoteAudio.muted=false; remoteAudio.play().catch(()=>{}); };
+    pc.addTransceiver('audio',{direction:'recvonly'});
+
+    // добавляем микрофон один раз; дальше управляем enabled
+    micTrack.enabled = false;
+    pc.addTrack(micTrack, new MediaStream([micTrack]));
+
+    setupDataChannel(pc.createDataChannel('oai-events'));
+
+    const offer = await pc.createOffer({ offerToReceiveAudio:true });
+    await pc.setLocalDescription(offer);
+
+    const { token, model } = await getEphemeral();
+    uiLog('Эфемерная модель: ' + model);
+
+    const sdpResponse = await fetch(`https://api.openai.com/v1/realtime?model=${encodeURIComponent(model)}`, {
+      method:'POST',
+      headers:{
+        'Authorization': `Bearer ${token}`,
+        'Content-Type': 'application/sdp',
+        'Accept': 'application/sdp',
+        'OpenAI-Beta':'realtime=v1'
+      },
+      body: offer.sdp
+    });
+    const answer = await sdpResponse.text();
+    if (!answer.startsWith('v=')) throw new Error('Realtime вернул не SDP');
+    await pc.setRemoteDescription({ type:'answer', sdp: answer });
+    statusEl.textContent='Подключено';
+  }
+
+  function toggleMicSending(){
+    if(!micTrack || ended) return;
+    micTrack.enabled = !micTrack.enabled;
+    uiLog('Микрофон ' + (micTrack.enabled ? 'ВКЛ' : 'ВЫКЛ'));
+    talkBtn.textContent = micTrack.enabled ? '🎤 Выкл микрофон' : '🎤 Вкл микрофон';
+  }
+
+  function endConversation(){
+    if (ended) return;
+    ended = true;
+    try { if (respActive) send({ type:'response.cancel' }); } catch {}
+    try { dc?.close(); } catch {}
+    try { pc?.getSenders()?.forEach(s => { try { pc.removeTrack(s); } catch {} }); } catch {}
+    try { micStream?.getTracks()?.forEach(t => { try { t.stop(); } catch {} }); } catch {}
+    try { pc?.close(); } catch {}
+    try { if (remoteAudio) { remoteAudio.pause(); remoteAudio.srcObject = null; } } catch {}
+    uiLog('— беседа завершена —');
+  }
+
+  connectBtn.onclick = () => connect().catch(err => { uiLog('Ошибка подключения: '+err.message); statusEl.textContent='Ошибка'; });
+  talkBtn.onclick = () => toggleMicSending();
+  endBtn.onclick = () => endConversation();
+  saveRawBtn.onclick = () => saveRaw();
+  voiceSelect.onchange = () => { if(dc?.readyState === 'open') send({ type:'session.update', session:{ voice: voiceSelect.value }}); };
+})();
+</script>
+</body>
+</html>
